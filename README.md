@@ -76,6 +76,25 @@ Generate the defaults and edit them to match your vault:
 obsidian-mcp --print-schema > "/path/to/vault/.obsidian-mcp/schema.json"
 ```
 
+### Adapting to an existing vault
+
+The schema can describe vaults that were not built for this server, such as a Notion export with Obsidian Bases dashboards:
+
+| Option | Use |
+|---|---|
+| `id_property: ""` | The note's file name is the identifier (when names are not unique, e.g. Work Products) |
+| `parent_key_property` | A text code such as `Matter Number`, used to find the parent when the link is missing, checked against the link, and filled in on creation |
+| `link_style: "path"` | Write links as `[[Records/Matters/X]]` instead of `[[X]]` |
+| `completed_flag_property` | A checkbox such as `Filed` that marks a record done, instead of a status value |
+| `record_id_property` | Property that gets a new UUID on creation (e.g. `record-id`) |
+| `fields.docket_types` / `fields.always_active_types` | Which types appear on the docket, and which stay on it even when filed (mirror your Bases filters) |
+| `fields.*: ""` | Leave a docket field empty when the vault has no such property (priority, next action, …) |
+| `client_reference_folders` | Folders of client-specific notes, e.g. `Templates/Reference/Clients - {Name}`, listed in client and matter context |
+| `unique_properties` | Per-note identifiers (`notion-id`, `record-id`) that are never copied from templates |
+
+Property names may contain spaces and capitals (`File By Date`). When the server changes properties it rewrites only those
+lines; every other line keeps its exact text and quoting, so values like `'24711045.5'` or `'3658'` never change type.
+
 `samples/demo-vault` is a complete example (fictional client DEMO, matter DEMO-101-A). Open it in Obsidian or point the server at it.
 
 ## Data integrity and safety
@@ -104,7 +123,7 @@ The firm's docketing system remains authoritative for legal deadlines; the serve
 Requires the [.NET 10 SDK](https://dotnet.microsoft.com/download).
 
 ```bash
-dotnet test                                    # 44 unit + end-to-end tests
+dotnet test                                    # 50 unit + end-to-end tests
 dotnet pack src/ObsidianMcp.Server -c Release -o artifacts
 dotnet tool install -g --add-source ./artifacts obsidian-mcp
 obsidian-mcp --help

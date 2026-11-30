@@ -709,7 +709,8 @@ public sealed class VaultService
         var block = new List<string>();
         if (at - 1 == start) block.Add("");
         block.AddRange(insert.Replace("\r\n", "\n").TrimEnd('\n').Split('\n'));
-        if (lines.Skip(at).Any(l => !string.IsNullOrWhiteSpace(l))) block.Add("");
+        // Keep one blank line before the next heading, without doubling an existing one.
+        if (lines.Skip(at).Any(l => !string.IsNullOrWhiteSpace(l)) && !string.IsNullOrWhiteSpace(lines[at])) block.Add("");
         lines.InsertRange(at, block);
         return string.Join('\n', lines);
     }
@@ -732,12 +733,14 @@ public sealed class VaultService
     public static (string Content, Dictionary<string, object?> Properties) WithProperties(
         string content, IReadOnlyDictionary<string, object?>? set, IEnumerable<string>? remove, string rel)
     {
-        var (yaml, body) = NoteParser.SplitFrontmatter(content);
-        var fm = NoteParser.ParseYaml(yaml);
-        if (fm.ContainsKey("_error")) throw new VaultException($"'{rel}' has invalid YAML frontmatter; fix it with update_note first.");
-        foreach (var (k, v) in set ?? new Dictionary<string, object?>()) fm[k] = v;
-        foreach (var k in remove ?? []) fm.Remove(k);
-        return (NoteParser.Compose(fm, body), fm);
+        var (yaml, _) = NoteParser.SplitFrontmatter(content);
+        if (NoteParser.ParseYaml(yaml).ContainsKey("_error"))
+            throw new VaultException($"'{rel}' has invalid YAML frontmatter; fix it in Obsidian first.");
+        // Only the changed properties are rewritten; all other lines are kept exactly as they are.
+        var updated = FrontmatterWriter.Apply(content, set, remove);
+        var fm = NoteParser.ParseYaml(NoteParser.SplitFrontmatter(updated).Yaml);
+        if (fm.ContainsKey("_error")) throw new VaultException($"Updating the properties of '{rel}' would produce invalid YAML.");
+        return (updated, fm);
     }
 
     public Task<(string NewPath, IReadOnlyList<ChangeResult> Changes)> MoveNote(string from, string to, bool updateLinks, WriteOptions opts) => WriteAsync(async () =>

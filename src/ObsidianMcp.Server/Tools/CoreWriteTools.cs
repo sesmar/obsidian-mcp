@@ -42,6 +42,9 @@ public sealed class CoreWriteTools(VaultService vault, RecordService records)
             var t = vault.TryGetNote(template) ?? vault.TryGetNote($"{records.Schema.TemplatesFolder}/{template}")
                     ?? throw new VaultException($"Template not found: '{template}'.");
             var filled = t.Content.Replace("{{title}}", Path.GetFileNameWithoutExtension(rel)).Replace("{{date}}", RecordService.Today());
+            // Never copy per-note identifiers (e.g. notion-id, record-id) from the template.
+            var ids = t.Properties.Keys.Where(k => records.Schema.UniqueProperties.Contains(k, StringComparer.OrdinalIgnoreCase)).ToList();
+            if (ids.Count > 0) filled = FrontmatterWriter.Apply(filled, null, ids);
             text = string.IsNullOrWhiteSpace(content) ? filled : filled.TrimEnd() + "\n\n" + content;
         }
         if (properties is { Count: > 0 })
@@ -97,7 +100,7 @@ public sealed class CoreWriteTools(VaultService vault, RecordService records)
             if (hasReplace && yaml is not null && body.IndexOf(old_text, StringComparison.Ordinal) < 0 && before.Contains(old_text, StringComparison.Ordinal))
                 throw new VaultException("old_text is in the properties block; use set_properties instead.");
             var edited = hasReplace || hasAppend
-                ? (yaml is null ? EditBody(before, note.Path) : NoteParser.Compose(NoteParser.ParseYaml(yaml), EditBody(body, note.Path)))
+                ? NoteParser.ReplaceBody(before, EditBody(body, note.Path))
                 : before;
             var after = values.Count > 0 || remove_properties is { Length: > 0 }
                 ? VaultService.WithProperties(edited, values, remove_properties, note.Path).Content
@@ -177,18 +180,20 @@ public sealed class CoreWriteTools(VaultService vault, RecordService records)
         var c = records.Schema.WorkProductCollection;
         var set = (properties ?? []).ToDictionary(kv => kv.Key, kv => NoteParser.FromJson(kv.Value));
         var remove = new List<string>();
-        void Field(string name, string value)
+        void Field(string name, string value, string parameter)
         {
             if (string.IsNullOrWhiteSpace(value)) return;
+            if (string.IsNullOrEmpty(name))
+                throw new VaultException($"This vault's Work Products have no property for '{parameter}' (see get_schema). Use 'properties' with the vault's own property names.");
             if (value.Trim() == "-") remove.Add(name); else set[name] = value.Trim();
         }
-        Field(c.StatusProperty, status);
-        Field(f.Priority, priority);
-        Field(f.TargetDate, target_date);
-        Field(f.NextAction, next_action);
-        Field(f.WaitingOn, waiting_on);
-        Field(f.FollowUpDate, follow_up_date);
-        if (set.ContainsKey(f.DueDate)) throw new VaultException("Use the due_date parameter (with a reason and approval) to change the deadline.");
+        Field(c.StatusProperty, status, "status");
+        Field(f.Priority, priority, "priority");
+        Field(f.TargetDate, target_date, "target_date");
+        Field(f.NextAction, next_action, "next_action");
+        Field(f.WaitingOn, waiting_on, "waiting_on");
+        Field(f.FollowUpDate, follow_up_date, "follow_up_date");
+        if (set.Keys.Any(k => k.Equals(f.DueDate, StringComparison.OrdinalIgnoreCase))) throw new VaultException("Use the due_date parameter (with a reason and approval) to change the deadline.");
 
         var append = NoteAppender(RecordSchema.WorkProduct, append_note, note_heading, work_product);
         Func<string, string>? body = null;
@@ -219,16 +224,21 @@ public sealed class CoreWriteTools(VaultService vault, RecordService records)
     {
         var f = records.Schema.Fields;
         var c = records.Schema.WorkProductCollection;
-        var finalStatus = ToolHelpers.NullIfEmpty(status) ?? f.CompletedStatus;
-        if (!c.InactiveStatuses.Contains(finalStatus, StringComparer.OrdinalIgnoreCase))
-            throw new VaultException($"'{finalStatus}' is not a completion status. Use one of: {string.Join(", ", c.InactiveStatuses)}.");
-        var set = new Dictionary<string, object?>
+        var set = new Dictionary<string, object?>();
+        if (c.StatusProperty.Length > 0 && c.Properties.ContainsKey(c.StatusProperty))
         {
-            [c.StatusProperty] = finalStatus,
-            [f.CompletedDate] = ToolHelpers.NullIfEmpty(completed_date) ?? RecordService.Today(),
-        };
-        var heading = records.Schema.HistorySections.FirstOrDefault(h => h.Equals("Outcome", StringComparison.OrdinalIgnoreCase))
-                      ?? records.Schema.HistorySections.FirstOrDefault() ?? "Outcome";
+            var finalStatus = ToolHelpers.NullIfEmpty(status) ?? f.CompletedStatus;
+            if (!c.InactiveStatuses.Contains(finalStatus, StringComparer.OrdinalIgnoreCase))
+                throw new VaultException($"'{finalStatus}' is not a completion status. Use one of: {string.Join(", ", c.InactiveStatuses)}.");
+            set[c.StatusProperty] = finalStatus;
+        }
+        else if (!string.IsNullOrWhiteSpace(status))
+            throw new VaultException("This vault's Work Products have no status property; completion is recorded with the completion flag.");
+        if (c.CompletedFlagProperty is { Length: > 0 } flag) set[flag] = true;
+        if (f.CompletedDate.Length > 0) set[f.CompletedDate] = ToolHelpers.NullIfEmpty(completed_date) ?? RecordService.Today();
+        if (set.Count == 0) throw new VaultException("The schema defines no status, completion flag or completion date for Work Products.");
+        // Outcomes always go under "Outcome", which is also read back as matter history.
+        const string heading = "Outcome";
         Func<string, string>? body = string.IsNullOrWhiteSpace(outcome) ? null
             : b => VaultService.AppendContent(b, outcome.Trim(), heading, work_product);
         return records.UpdateRecord(RecordSchema.WorkProduct, work_product, set, null, ToolHelpers.Opts(dry_run, expected_version),

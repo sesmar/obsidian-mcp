@@ -73,6 +73,14 @@ public sealed class RecordSet
         return resolved is null ? null : records.FirstOrDefault(x => x.Path.Equals(resolved, VaultService.PathComparison));
     }
 
+    /// <summary>Finds a record by its identifier only.</summary>
+    public Record? FindById(string collection, string id) =>
+        ByCollection[collection].FirstOrDefault(x => x.Id.Equals(id.Trim(), StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>The link text for a record, in the collection's link style.</summary>
+    public static string LinkTo(Record target, CollectionSchema ownerSchema) =>
+        ownerSchema.LinkStyle.Equals("path", StringComparison.OrdinalIgnoreCase) ? $"[[{target.Path[..^3]}]]" : $"[[{target.Note.Title}]]";
+
     public Record Require(string collection, string? reference) =>
         Find(collection, reference) ?? throw new VaultException(
             $"{_schema.Collections[collection].Label} not found: '{reference}'.");
@@ -86,6 +94,9 @@ public sealed class RecordSet
         {
             var value = record.Get(c.ParentProperty);
             parent = value is null ? null : Find(c.ParentCollection, value);
+            // Fall back to the parent's identifier stored as text (e.g. "Matter Number") when the link is missing.
+            if (parent is null && value is null && c.ParentKeyProperty is { Length: > 0 } key && record.Get(key) is { } code)
+                parent = FindById(c.ParentCollection, code);
         }
         _parents[record] = parent;
         return parent;

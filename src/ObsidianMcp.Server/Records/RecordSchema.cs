@@ -16,7 +16,7 @@ public sealed class RecordSchema
 
     public Dictionary<string, CollectionSchema> Collections { get; set; } = DefaultCollections();
 
-    /// <summary>Docket property names on Work Product records.</summary>
+    /// <summary>Docket property names on Work Product records. Leave a name empty if the vault has no such property.</summary>
     public WorkProductFields Fields { get; set; } = new();
 
     /// <summary>Knowledge-base categories and the folders that hold them.</summary>
@@ -42,6 +42,15 @@ public sealed class RecordSchema
     /// <summary>Client note headings returned as "preferences" in matter / work product context.</summary>
     public List<string> ClientContextSections { get; set; } =
         ["Drafting Preferences", "Reporting Requirements", "Prosecution Guidelines", "Client Guidelines", "Contacts"];
+
+    /// <summary>
+    /// Folders holding client-specific reference notes (email/application templates, guidelines…). Tokens such as
+    /// {client_name} or {Name} are filled from the client's properties. Their notes are listed in client and matter context.
+    /// </summary>
+    public List<string> ClientReferenceFolders { get; set; } = [];
+
+    /// <summary>Per-note identifier properties that are never copied from a template into a new note.</summary>
+    public List<string> UniqueProperties { get; set; } = ["record-id", "notion-id", "uid", "id"];
 
     /// <summary>Headings summarised from completed Work Products in matter history.</summary>
     public List<string> HistorySections { get; set; } = ["Strategy", "Outcome", "Summary"];
@@ -212,6 +221,7 @@ public sealed class CollectionSchema
     public string Label { get; set; } = "";
     /// <summary>Vault folder containing the records (all notes below it belong to the collection).</summary>
     public string Folder { get; set; } = "";
+    /// <summary>Identifier property. Empty means the note's file name is the identifier.</summary>
     public string IdProperty { get; set; } = "id";
     public string? TitleProperty { get; set; }
     /// <summary>
@@ -225,6 +235,17 @@ public sealed class CollectionSchema
     public Dictionary<string, PropertySchema> Properties { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public string? ParentCollection { get; set; }
     public string? ParentProperty { get; set; }
+    /// <summary>
+    /// Optional property holding the parent's identifier as plain text (e.g. "Matter Number"). Used to resolve the parent
+    /// when the link is missing, checked for consistency with the link, and filled automatically on creation.
+    /// </summary>
+    public string? ParentKeyProperty { get; set; }
+    /// <summary>How links to the parent are written: "name" ([[Note]]) or "path" ([[Folder/Note]]).</summary>
+    public string LinkStyle { get; set; } = "name";
+    /// <summary>Optional checkbox property that marks a record finished (e.g. "Filed"); true means inactive.</summary>
+    public string? CompletedFlagProperty { get; set; }
+    /// <summary>Optional property that receives a new UUID when a record is created (e.g. "record-id").</summary>
+    public string? RecordIdProperty { get; set; }
     public string StatusProperty { get; set; } = "status";
     /// <summary>Statuses meaning "no longer active" (completed, closed, archived…).</summary>
     public List<string> InactiveStatuses { get; set; } = [];
@@ -261,4 +282,11 @@ public sealed class WorkProductFields
     public string ReadyForFilingStatus { get; set; } = "Ready for Filing";
     public string CompletedStatus { get; set; } = "Completed";
     public string ReopenedStatus { get; set; } = "In Progress";
+    /// <summary>
+    /// Types that belong on the docket. Null means all. Open Work Products of other (or missing) types are reported by
+    /// get_docket_exceptions as unclassified instead of appearing on the docket.
+    /// </summary>
+    public List<string>? DocketTypes { get; set; }
+    /// <summary>Types that stay on the docket even when marked completed/filed (e.g. ongoing transactional work).</summary>
+    public List<string> AlwaysActiveTypes { get; set; } = [];
 }

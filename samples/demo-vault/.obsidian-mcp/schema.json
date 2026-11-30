@@ -38,6 +38,7 @@
           "type": "date"
         }
       },
+      "link_style": "name",
       "status_property": "status",
       "inactive_statuses": [
         "Inactive",
@@ -137,6 +138,7 @@
       },
       "parent_collection": "client",
       "parent_property": "client",
+      "link_style": "name",
       "status_property": "status",
       "inactive_statuses": [
         "Closed",
@@ -247,6 +249,7 @@
       },
       "parent_collection": "matter",
       "parent_property": "matter",
+      "link_style": "name",
       "status_property": "status",
       "inactive_statuses": [
         "Completed",
@@ -274,7 +277,8 @@
     "waiting_status": "Waiting",
     "ready_for_filing_status": "Ready for Filing",
     "completed_status": "Completed",
-    "reopened_status": "In Progress"
+    "reopened_status": "In Progress",
+    "always_active_types": []
   },
   "knowledge_folders": {
     "case_law": "Knowledge/Case Law",
@@ -302,6 +306,13 @@
     "Prosecution Guidelines",
     "Client Guidelines",
     "Contacts"
+  ],
+  "client_reference_folders": [],
+  "unique_properties": [
+    "record-id",
+    "notion-id",
+    "uid",
+    "id"
   ],
   "history_sections": [
     "Strategy",

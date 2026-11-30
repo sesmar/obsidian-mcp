@@ -22,9 +22,6 @@ public sealed record ParsedNote(
 public static partial class NoteParser
 {
     private static readonly IDeserializer Yaml = new DeserializerBuilder().Build();
-    private static readonly ISerializer YamlOut = new SerializerBuilder()
-        .WithIndentedSequences()
-        .Build();
 
     [GeneratedRegex(@"\A---[ \t]*\r?\n(.*?)(?:\r?\n)?^(?:---|\.\.\.)[ \t]*(?:\r?\n|\z)", RegexOptions.Singleline | RegexOptions.Multiline)]
     private static partial Regex FrontmatterRegex();
@@ -119,12 +116,11 @@ public static partial class NoteParser
         }
     }
 
-    /// <summary>Rebuilds a note from a frontmatter dictionary and body.</summary>
+    /// <summary>Builds a note from a frontmatter dictionary and body (used for new notes).</summary>
     public static string Compose(Dictionary<string, object?> frontmatter, string body)
     {
         if (frontmatter.Count == 0) return body;
-        var yaml = YamlOut.Serialize(frontmatter).TrimEnd();
-        return $"---\n{yaml}\n---\n{body}";
+        return $"---\n{FrontmatterWriter.Render(frontmatter)}\n---\n{body}";
     }
 
     /// <summary>Converts a JSON value (from a tool argument) into plain .NET objects suitable for YAML.</summary>
@@ -259,5 +255,161 @@ public static partial class NoteParser
             }
         }
         return sb.ToString();
+    }
+}
+
+/// <summary>
+/// Edits YAML frontmatter line by line so that only the properties being changed are rewritten. Every other line,
+/// including its quoting style (e.g. '2026-03-26', '18/499,207 ', null), is preserved byte for byte, so values never
+/// silently change type (a quoted '3658' must not become the number 3658).
+/// </summary>
+public static partial class FrontmatterWriter
+{
+    [GeneratedRegex(@"^(?:'(?<k>(?:[^']|'')*)'|""(?<k>(?:[^""\\]|\\.)*)""|(?<k>[^\s#'""\-][^:]*?|-[^\s:][^:]*?))[ \t]*:(?:[ \t]|$)")]
+    private static partial Regex KeyLine();
+
+    [GeneratedRegex(@"^[-+]?(\d[\d_]*(\.\d*)?|\.\d+)([eE][-+]?\d+)?$|^0x[0-9a-fA-F]+$|^0o[0-7]+$|^[-+]?\.(inf|Inf|INF)$|^\.(nan|NaN|NAN)$")]
+    private static partial Regex NumberLike();
+
+    [GeneratedRegex(@"^\d{4}-\d{1,2}-\d{1,2}")]
+    private static partial Regex DateLike();
+
+    private static readonly HashSet<string> Reserved = new(StringComparer.OrdinalIgnoreCase)
+        { "true", "false", "yes", "no", "on", "off", "y", "n", "null", "~" };
+
+    /// <summary>Applies property changes to a note, preserving all untouched frontmatter lines and the body.</summary>
+    public static string Apply(string content, IReadOnlyDictionary<string, object?>? set, IEnumerable<string>? remove)
+    {
+        var bom = content.StartsWith('﻿') ? "﻿" : "";
+        var text = bom.Length > 0 ? content[1..] : content;
+        var newline = text.Contains("\r\n") ? "\r\n" : "\n";
+        var (yaml, body) = NoteParser.SplitFrontmatter(text);
+        var lines = yaml is null ? new List<string>() : yaml.Replace("\r\n", "\n").Split('\n').ToList();
+        if (lines.Count == 1 && lines[0].Length == 0) lines.Clear();
+
+        var removals = new HashSet<string>(remove ?? [], StringComparer.Ordinal);
+        foreach (var key in removals)
+        {
+            var (start, end) = FindBlock(lines, key);
+            if (start >= 0) lines.RemoveRange(start, end - start);
+        }
+        foreach (var (key, value) in set ?? new Dictionary<string, object?>())
+        {
+            var rendered = RenderProperty(key, value);
+            var (start, end) = FindBlock(lines, key);
+            if (start >= 0)
+            {
+                lines.RemoveRange(start, end - start);
+                lines.InsertRange(start, rendered);
+            }
+            else
+            {
+                // Append after the last non-blank line of the block.
+                var at = lines.Count;
+                while (at > 0 && string.IsNullOrWhiteSpace(lines[at - 1])) at--;
+                lines.InsertRange(at, rendered);
+            }
+        }
+
+        // All properties removed: drop the empty block and the blank line that separated it from the body.
+        if (lines.Count == 0) return bom + (yaml is null ? body : body.TrimStart('\r', '\n'));
+        var block = "---" + newline + string.Join(newline, lines) + newline + "---" + newline;
+        return bom + block + body;
+    }
+
+    /// <summary>Renders a whole frontmatter block (for new notes), in dictionary order.</summary>
+    public static string Render(IReadOnlyDictionary<string, object?> properties) =>
+        string.Join("\n", properties.SelectMany(kv => RenderProperty(kv.Key, kv.Value)));
+
+    private static (int Start, int End) FindBlock(List<string> lines, string key)
+    {
+        for (var i = 0; i < lines.Count; i++)
+        {
+            var m = KeyLine().Match(lines[i]);
+            if (!m.Success || UnescapeKey(m) != key) continue;
+            var end = i + 1;
+            // Continuation lines: indented lines, or block-sequence items written at column 0.
+            while (end < lines.Count && (lines[end].Length == 0 ? NextIsContinuation(lines, end) : char.IsWhiteSpace(lines[end][0]) || lines[end].StartsWith("- ") || lines[end] == "-"))
+                end++;
+            return (i, end);
+        }
+        return (-1, -1);
+    }
+
+    private static bool NextIsContinuation(List<string> lines, int blank)
+    {
+        for (var j = blank + 1; j < lines.Count; j++)
+        {
+            if (lines[j].Length == 0) continue;
+            return char.IsWhiteSpace(lines[j][0]) || lines[j].StartsWith("- ");
+        }
+        return false;
+    }
+
+    private static string UnescapeKey(Match m)
+    {
+        var k = m.Groups["k"].Value;
+        return m.Value.StartsWith('\'') ? k.Replace("''", "'") : m.Value.StartsWith('"') ? Regex.Unescape(k) : k.TrimEnd();
+    }
+
+    private static List<string> RenderProperty(string key, object? value)
+    {
+        var k = Scalar(key, isKey: true);
+        switch (value)
+        {
+            case null: return [$"{k}: null"];
+            case IEnumerable<object?> list when value is not string:
+            {
+                var items = list.ToList();
+                if (items.Count == 0) return [$"{k}: []"];
+                return [$"{k}:", .. items.Select(i => "  - " + ScalarValue(i))];
+            }
+            case IDictionary<string, object?> map:
+            {
+                var yaml = new YamlDotNet.Serialization.SerializerBuilder().Build().Serialize(map).TrimEnd();
+                return [$"{k}:", .. yaml.Split('\n').Select(l => "  " + l)];
+            }
+            default: return [$"{k}: {ScalarValue(value)}"];
+        }
+    }
+
+    private static string ScalarValue(object? value) => value switch
+    {
+        null => "null",
+        bool b => b ? "true" : "false",
+        int or long or short or byte => Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture)!,
+        double d => d.ToString("R", System.Globalization.CultureInfo.InvariantCulture),
+        float f => f.ToString("R", System.Globalization.CultureInfo.InvariantCulture),
+        decimal m => m.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        DateOnly d => $"'{d:yyyy-MM-dd}'",
+        _ => Scalar(Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture) ?? "", isKey: false),
+    };
+
+    /// <summary>A string as YAML: plain when unambiguous, otherwise quoted so it always reads back as the same string.</summary>
+    public static string Scalar(string s, bool isKey)
+    {
+        if (s.Contains('\n') || s.Contains('\r') || s.Any(char.IsControl))
+            return System.Text.Json.JsonSerializer.Serialize(s); // JSON strings are valid YAML double-quoted scalars
+        var plain = s.Length > 0
+                    && s == s.Trim()
+                    && !Reserved.Contains(s)
+                    && !NumberLike().IsMatch(s)
+                    && !DateLike().IsMatch(s)
+                    && "-?:,[]{}#&*!|>'\"%@`".IndexOf(s[0]) < 0
+                    && !s.Contains(": ") && !s.Contains(" #") && !s.EndsWith(':')
+                    && !(isKey && s.Contains(':'));
+        return plain ? s : "'" + s.Replace("'", "''") + "'";
+    }
+}
+
+public static partial class NoteParser
+{
+    /// <summary>Replaces the body of a note, keeping its frontmatter text exactly as it is.</summary>
+    public static string ReplaceBody(string content, string newBody)
+    {
+        var bom = content.StartsWith('﻿') ? "﻿" : "";
+        var text = bom.Length > 0 ? content[1..] : content;
+        var m = FrontmatterRegex().Match(text);
+        return bom + (m.Success ? text[..m.Length] : "") + newBody;
     }
 }

@@ -35,6 +35,13 @@ public sealed partial class RecordService
 
     public string? CollectionOf(string path) => RecordSet.CollectionOf(Schema, path);
 
+    public static bool? ParseBool(string? value) => value?.Trim().ToLowerInvariant() switch
+    {
+        "true" or "yes" or "y" or "1" or "on" or "x" => true,
+        "false" or "no" or "n" or "0" or "off" or "" => false,
+        _ => null,
+    };
+
     public static string Today() => DateOnly.FromDateTime(DateTime.Now).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
     // ------------------------------------------------------------------ validation
@@ -66,19 +73,40 @@ public sealed partial class RecordService
                     case "number" when !double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out _):
                         Add("error", "invalid_number", $"'{value}' in '{name}' is not a number.", name);
                         break;
+                    case "boolean" when ParseBool(value) is null:
+                        Add("error", "invalid_boolean", $"'{value}' in '{name}' is not true/false.", name);
+                        break;
                 }
             }
         }
 
-        if (c.ParentCollection is not null && c.ParentProperty is not null && record.Get(c.ParentProperty) is { } parentRef)
+        if (c.ParentCollection is not null && c.ParentProperty is not null)
         {
-            if (set.Find(c.ParentCollection, parentRef) is null)
-                Add("error", "unresolved_parent",
-                    $"'{c.ParentProperty}' refers to '{parentRef}', which is not an existing {Schema.Collections[c.ParentCollection].Label}.", c.ParentProperty);
+            var parentLabel = Schema.Collections[c.ParentCollection].Label;
+            var parentRef = record.Get(c.ParentProperty);
+            var linked = parentRef is null ? null : set.Find(c.ParentCollection, parentRef);
+            if (parentRef is not null && linked is null)
+                Add("error", "unresolved_parent", $"'{c.ParentProperty}' refers to '{parentRef}', which is not an existing {parentLabel}.", c.ParentProperty);
+
+            if (c.ParentKeyProperty is { Length: > 0 } keyProp && record.Get(keyProp) is { } key)
+            {
+                var byKey = set.FindById(c.ParentCollection, key);
+                if (parentRef is null && byKey is not null)
+                    Add("warning", "parent_link_missing", $"'{c.ParentProperty}' is empty; the {parentLabel} was found through '{keyProp}' = '{key}'. Add the link.", c.ParentProperty);
+                else if (parentRef is null && byKey is null)
+                    Add("error", "unresolved_parent", $"No {parentLabel} link, and '{keyProp}' = '{key}' matches no {parentLabel}.", keyProp);
+                else if (linked is not null && !linked.Id.Equals(key.Trim(), StringComparison.OrdinalIgnoreCase))
+                    Add("error", "parent_mismatch", $"'{c.ParentProperty}' links to '{linked.Id}' but '{keyProp}' is '{key}'.", keyProp);
+            }
         }
 
-        if (record.Get(c.IdProperty) is null && !c.Required.Contains(c.IdProperty))
+        if (c.IdProperty.Length > 0 && record.Get(c.IdProperty) is null && !c.Required.Contains(c.IdProperty))
             Add("warning", "missing_id", $"No '{c.IdProperty}' property; the file name is used as identifier.", c.IdProperty);
+
+        // Leading/trailing spaces in identifiers and codes break matching (e.g. ' CTRE').
+        foreach (var prop in new[] { c.IdProperty, c.ParentKeyProperty })
+            if (prop is { Length: > 0 } && record.Properties.TryGetValue(prop, out var raw) && raw is string str && str.Length > 0 && str != str.Trim())
+                Add("warning", "untrimmed_value", $"'{prop}' has leading or trailing spaces: '{str}'.", prop);
 
         return issues;
     }
@@ -106,6 +134,9 @@ public sealed partial class RecordService
                 var d = RecordSet.ParseDate(s) ?? throw new VaultException($"'{s}' is not a valid date for '{property}'. Use YYYY-MM-DD.");
                 return d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             }
+            case "boolean":
+                return value is bool ? value : ParseBool(Convert.ToString(value, CultureInfo.InvariantCulture))
+                    ?? throw new VaultException($"'{value}' is not a valid value for '{property}'. Use true or false.");
             case "list" when value is string str:
                 return str.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Cast<object?>().ToList();
             default:
@@ -150,24 +181,35 @@ public sealed partial class RecordService
             parentReference ??= props.TryGetValue(c.ParentProperty, out var pv) ? Convert.ToString(pv, CultureInfo.InvariantCulture) : null;
             parent = set.Require(c.ParentCollection, parentReference ?? throw new VaultException(
                 $"A {Schema.Collections[c.ParentCollection].Label} is required to create a {c.Label}."));
-            props[c.ParentProperty] = $"[[{parent.Note.Title}]]";
+            props[c.ParentProperty] = RecordSet.LinkTo(parent, c);
+            if (c.ParentKeyProperty is { Length: > 0 } keyProp) props[keyProp] = parent.Id;
         }
 
-        var id = props.TryGetValue(c.IdProperty, out var idv) ? Convert.ToString(idv, CultureInfo.InvariantCulture)?.Trim() : null;
-        if (string.IsNullOrEmpty(id))
+        // Identifier: an id property, or (when IdProperty is empty) the file name derived from the title.
+        var titleBased = c.IdProperty.Length == 0;
+        string id;
+        if (titleBased)
         {
-            id = collection == RecordSchema.WorkProduct && parent is not null
-                ? NextChildId(parent, set, collection)
-                : throw new VaultException($"'{c.IdProperty}' is required to create a {c.Label}.");
+            id = (c.TitleProperty is { Length: > 0 } tp && props.TryGetValue(tp, out var tv) ? Convert.ToString(tv, CultureInfo.InvariantCulture)?.Trim() : null)
+                 ?? throw new VaultException($"'{c.TitleProperty}' is required to create a {c.Label}.");
+            if (id.Length == 0) throw new VaultException($"'{c.TitleProperty}' is required to create a {c.Label}.");
         }
-        if (id.IndexOfAny(['[', ']', '|', '#', '^']) >= 0) throw new VaultException($"'{c.IdProperty}' may not contain [ ] | # ^.");
-        props[c.IdProperty] = id;
-        if (set.Find(collection, id) is { } existing && existing.Id.Equals(id, StringComparison.OrdinalIgnoreCase))
-            throw new VaultException($"A {c.Label} with {c.IdProperty} '{id}' already exists: {existing.Path}");
+        else
+        {
+            var given = props.TryGetValue(c.IdProperty, out var idv) ? Convert.ToString(idv, CultureInfo.InvariantCulture)?.Trim() : null;
+            id = !string.IsNullOrEmpty(given) ? given
+                : collection == RecordSchema.WorkProduct && parent is not null ? NextChildId(parent, set, collection)
+                : throw new VaultException($"'{c.IdProperty}' is required to create a {c.Label}.");
+            if (id.IndexOfAny(['[', ']', '|', '#', '^']) >= 0) throw new VaultException($"'{c.IdProperty}' may not contain [ ] | # ^.");
+            props[c.IdProperty] = id;
+            if (set.FindById(collection, id) is { } existing)
+                throw new VaultException($"A {c.Label} with {c.IdProperty} '{id}' already exists: {existing.Path}");
+        }
 
         foreach (var (name, prop) in c.Properties)
-            if (prop.Default is not null && !props.ContainsKey(name)) props[name] = prop.Default;
+            if (prop.Default is not null && !props.ContainsKey(name)) props[name] = NormalizeValue(c, name, prop.Default);
         if (c.Properties.ContainsKey("created") && !props.ContainsKey("created")) props["created"] = Today();
+        if (c.RecordIdProperty is { Length: > 0 } rid && !props.ContainsKey(rid)) props[rid] = Guid.NewGuid().ToString();
 
         var tokens = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var (k, v) in props) tokens[k] = VaultService.PropertyValues(v).FirstOrDefault() ?? "";
@@ -179,6 +221,13 @@ public sealed partial class RecordService
 
         var template = c.Template is null ? null : _vault.TryGetNote(c.Template);
         var path = RenderPath(c, tokens, id);
+        if (titleBased)
+        {
+            // Same convention as Obsidian: "Name.md", then "Name (2).md", "Name (3).md"…
+            var stem = path[..^3];
+            for (var n = 2; _vault.ReadCurrent(path) is not null; n++) path = $"{stem} ({n}).md";
+            id = Path.GetFileNameWithoutExtension(path);
+        }
         var content = BuildContent(c, template, props, body, tokens);
         var candidate = Candidate(collection, path, content);
         ThrowIfErrors(Validate(candidate, set), $"create {c.Label}");
@@ -210,9 +259,18 @@ public sealed partial class RecordService
         return path;
     }
 
-    private static string SafeFileName(string value) =>
-        // Also strip leading/trailing dots: "Acme Inc." would otherwise become "Acme Inc..md" (and Windows forbids trailing dots).
-        Regex.Replace(value, @"[\\/:*?""<>|#^\[\]]", "-").Trim().Trim('.').Trim();
+    /// <summary>
+    /// File-name-safe text: characters that are invalid in file names or break Obsidian links become '-', whitespace is
+    /// collapsed, leading/trailing dots and spaces are removed (Windows forbids trailing dots) and the result is capped at 65
+    /// characters, matching the vault's record forms.
+    /// </summary>
+    private static string SafeFileName(string value)
+    {
+        var s = Regex.Replace(value.Normalize(System.Text.NormalizationForm.FormC), @"[<>:""/\\|?*#^%\[\]\x00-\x1f]", "-");
+        s = Regex.Replace(s, @"\s+", " ").Trim(' ', '.');
+        if (s.Length > 65) s = s[..65].TrimEnd(' ', '.');
+        return s;
+    }
 
     private string BuildContent(CollectionSchema c, Note? template, Dictionary<string, object?> props, string? body, Dictionary<string, string> tokens)
     {
@@ -226,7 +284,8 @@ public sealed partial class RecordService
         var fm = new Dictionary<string, object?>();
         if (template is not null)
             foreach (var (k, v) in template.Properties)
-                fm[k] = v is string s ? Fill(s) : v;
+                if (!Schema.UniqueProperties.Contains(k, StringComparer.OrdinalIgnoreCase))
+                    fm[k] = v is string s ? Fill(s) : v;
         foreach (var (k, v) in props) fm[k] = v;
 
         string text;
@@ -234,7 +293,7 @@ public sealed partial class RecordService
         else if (template is not null) text = Fill(template.Parsed.Body).TrimStart('\n');
         else
         {
-            var title = tokens.GetValueOrDefault(c.TitleProperty ?? "", "") is { Length: > 0 } t ? t : tokens[c.IdProperty];
+            var title = tokens.GetValueOrDefault(c.TitleProperty ?? "", "") is { Length: > 0 } t ? t : tokens.GetValueOrDefault(c.IdProperty, "");
             text = $"# {title}\n";
             if (c.NotesHeading is not null) text += $"\n## {c.NotesHeading}\n";
             if (c.ChecklistHeading is not null) text += $"\n## {c.ChecklistHeading}\n";
@@ -255,27 +314,30 @@ public sealed partial class RecordService
         var removals = (remove ?? []).ToList();
 
         var touched = changes.Keys.Concat(removals).ToList();
-        if (touched.Any(k => k.Equals(c.IdProperty, StringComparison.OrdinalIgnoreCase)) &&
+        if (c.IdProperty.Length > 0 && touched.Any(k => k.Equals(c.IdProperty, StringComparison.OrdinalIgnoreCase)) &&
             changes.TryGetValue(c.IdProperty, out var newId) && !Equals(Convert.ToString(newId, CultureInfo.InvariantCulture), record.Id))
             throw new VaultException($"'{c.IdProperty}' is a stable identifier and cannot be changed.");
-        if (removals.Contains(c.IdProperty, StringComparer.OrdinalIgnoreCase))
+        if (c.IdProperty.Length > 0 && removals.Contains(c.IdProperty, StringComparer.OrdinalIgnoreCase))
             throw new VaultException($"'{c.IdProperty}' cannot be removed.");
         if (!allowProtected)
         {
             var blocked = touched.Where(k => c.ProtectedProperties.Contains(k, StringComparer.OrdinalIgnoreCase)
                                              && !(changes.TryGetValue(k, out var nv) && Equals(Convert.ToString(nv, CultureInfo.InvariantCulture), record.Get(k)))).ToList();
             if (blocked.Count > 0)
-                throw new VaultException($"'{string.Join("', '", blocked)}' is protected. Use update_work_product_due_date with the user's explicit approval.");
+                throw new VaultException($"'{string.Join("', '", blocked)}' is protected. Change it with update_work_product's due_date parameter, which needs a reason and the user's explicit approval.");
         }
         if (c.ParentProperty is not null && changes.TryGetValue(c.ParentProperty, out var newParent) && newParent is not null && c.ParentCollection is not null)
-            changes[c.ParentProperty] = $"[[{records.Require(c.ParentCollection, Convert.ToString(newParent, CultureInfo.InvariantCulture)).Note.Title}]]";
+        {
+            var newParentRecord = records.Require(c.ParentCollection, Convert.ToString(newParent, CultureInfo.InvariantCulture));
+            changes[c.ParentProperty] = RecordSet.LinkTo(newParentRecord, c);
+            if (c.ParentKeyProperty is { Length: > 0 } keyProp) changes[keyProp] = newParentRecord.Id;
+        }
 
         var before = _vault.ReadCurrent(record.Path) ?? throw new VaultException($"'{record.Path}' no longer exists.");
         var (after, _) = VaultService.WithProperties(before, changes, removals, record.Path);
         if (transformBody is not null)
         {
-            var (yaml, body) = NoteParser.SplitFrontmatter(after);
-            after = NoteParser.Compose(NoteParser.ParseYaml(yaml), transformBody(body));
+            after = NoteParser.ReplaceBody(after, transformBody(NoteParser.SplitFrontmatter(after).Body));
         }
         var candidate = Candidate(collection, record.Path, after);
         var issues = Validate(candidate, records);
