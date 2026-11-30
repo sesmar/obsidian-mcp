@@ -227,8 +227,11 @@ public sealed class DocketService(RecordService records)
             var it = ToItem(wp, set);
             void Add(string severity, string code, string msg, string? prop = null) =>
                 issues.Add(new ValidationIssue(severity, code, msg, wp.Path, wp.Id, prop));
-            if (it.Active && !it.OnDocket)
-                Add("warning", "unclassified", $"Open Work Product with {(it.Type is null ? "no type" : $"type '{it.Type}'")}, so it is not on the docket.", F.Type);
+            // Open work that is off the docket only because its type is missing or not a recognised value. (Allowed types that
+            // are deliberately not docket types, e.g. internal IT work, are fine.)
+            var allowedTypes = Schema.WorkProductCollection.Properties.TryGetValue(F.Type, out var tp) ? tp.Values : null;
+            if (it.Active && !it.OnDocket && (it.Type is null || (allowedTypes is { Count: > 0 } && !allowedTypes.Contains(it.Type, StringComparer.OrdinalIgnoreCase))))
+                Add("warning", "unclassified", $"Open Work Product with {(it.Type is null ? "no type" : $"unrecognised type '{it.Type}'")}, so it is not on the docket.", F.Type);
             if (it.OnDocket && it.DueDate is null && F.DueDate.Length > 0) Add("warning", "missing_due_date", "Active Work Product has no due date.", F.DueDate);
             if (it.OnDocket && it.NextAction is null && F.NextAction.Length > 0) Add("info", "missing_next_action", "Active Work Product has no next action.", F.NextAction);
             if (F.WaitingOn.Length > 0 && string.Equals(it.Status, F.WaitingStatus, StringComparison.OrdinalIgnoreCase) && it.WaitingOn is null)

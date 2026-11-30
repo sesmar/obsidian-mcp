@@ -65,6 +65,11 @@ public sealed class VaultStyleTests : IDisposable
         // Transactional stays on the docket even when filed; untyped work is "unclassified".
         _tv.Write("Records/Work Product/Agreement.md", "---\nName: Agreement\nFiled: true\nMatter Number: ACME-100-A\nType: Transactional\nMatter: '[[Records/Matters/ACME-100-A]]'\n---\n");
         _tv.Write("Records/Work Product/IT bucket.md", "---\nName: IT bucket\nFiled: false\nMatter Number: ACME-100-A\nType: null\n---\n");
+        // Matter whose file name and number disagree; Work Product with a link typed into its code property;
+        // allowed but non-docket type (no "unclassified" warning).
+        _tv.Write("Records/Matters/ACME-200-A.md", "---\nName: ACME-200-A\nClient No: ACME\nMatter Number: ACME-201-A\nClient: '[[Records/Clients/Acme]]'\n---\n");
+        _tv.Write("Records/Work Product/Linked code.md", $"---\nName: Linked code\nFiled: true\nMatter Number: \"[[ACME-100-A]]\"\nType: Office Action\nFile By Date: '{Day(-5)}'\nMatter:\n---\n");
+        _tv.Write("Records/Work Product/Search.md", $"---\nName: Search\nFiled: false\nMatter Number: ACME-100-A\nType: Patentability Search\nFile By Date: '{Day(9)}'\nMatter: '[[Records/Matters/ACME-100-A]]'\n---\n");
         // Link and code disagree.
         _tv.Write("Records/Work Product/Mismatch.md", $"---\nName: Mismatch\nFiled: false\nMatter Number: OTHER-1\nType: Office Action\nFile By Date: '{Day(40)}'\nMatter: '[[Records/Matters/ACME-100-A]]'\n---\n");
 
@@ -103,6 +108,11 @@ public sealed class VaultStyleTests : IDisposable
         Assert.Contains(issues, i => i.Code == "parent_mismatch" && i.RecordId == "Mismatch");
         Assert.Contains(issues, i => i.Code == "unclassified" && i.RecordId == "IT bucket");
         Assert.Contains(issues, i => i.Code == "untrimmed_value" && i.RecordId == "ACME");
+        Assert.Contains(issues, i => i.Code == "id_filename_mismatch" && i.Path == "Records/Matters/ACME-200-A.md");
+        Assert.Contains(issues, i => i.Code == "link_in_code_property" && i.RecordId == "Linked code");
+        Assert.DoesNotContain(issues, i => i.Code == "unresolved_parent" && i.RecordId == "Linked code"); // the link is tolerated
+        Assert.DoesNotContain(issues, i => i.Code == "unclassified" && i.RecordId == "Search");
+        Assert.Equal("ACME-100-A", _records.Snapshot().Parent(_records.Snapshot().Require(RecordSchema.WorkProduct, "Linked code"))?.Id);
     }
 
     [Fact]

@@ -88,8 +88,11 @@ public sealed partial class RecordService
             if (parentRef is not null && linked is null)
                 Add("error", "unresolved_parent", $"'{c.ParentProperty}' refers to '{parentRef}', which is not an existing {parentLabel}.", c.ParentProperty);
 
-            if (c.ParentKeyProperty is { Length: > 0 } keyProp && record.Get(keyProp) is { } key)
+            if (c.ParentKeyProperty is { Length: > 0 } keyProp && record.Get(keyProp) is { } rawKey)
             {
+                var key = VaultService.StripLink(rawKey);
+                if (rawKey.TrimStart().StartsWith("[["))
+                    Add("warning", "link_in_code_property", $"'{keyProp}' should hold the plain code '{key}', not a link '{rawKey}'.", keyProp);
                 var byKey = set.FindById(c.ParentCollection, key);
                 if (parentRef is null && byKey is not null)
                     Add("warning", "parent_link_missing", $"'{c.ParentProperty}' is empty; the {parentLabel} was found through '{keyProp}' = '{key}'. Add the link.", c.ParentProperty);
@@ -99,6 +102,12 @@ public sealed partial class RecordService
                     Add("error", "parent_mismatch", $"'{c.ParentProperty}' links to '{linked.Id}' but '{keyProp}' is '{key}'.", keyProp);
             }
         }
+
+        // When files are named after the identifier (path template ends in "{id}"), the two must agree; otherwise links by
+        // file name and lookups by identifier point at different records.
+        if (c.IdProperty.Length > 0 && c.PathTemplate is { } pt && pt.EndsWith("{" + c.IdProperty + "}", StringComparison.Ordinal) &&
+            record.Get(c.IdProperty) is { } idValue && !idValue.Equals(record.Note.Title, StringComparison.OrdinalIgnoreCase))
+            Add("error", "id_filename_mismatch", $"File '{record.Note.Title}' has '{c.IdProperty}' = '{idValue}'. Rename the file or correct the property.", c.IdProperty);
 
         if (c.IdProperty.Length > 0 && record.Get(c.IdProperty) is null && !c.Required.Contains(c.IdProperty))
             Add("warning", "missing_id", $"No '{c.IdProperty}' property; the file name is used as identifier.", c.IdProperty);

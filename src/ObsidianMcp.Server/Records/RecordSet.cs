@@ -96,7 +96,7 @@ public sealed class RecordSet
             parent = value is null ? null : Find(c.ParentCollection, value);
             // Fall back to the parent's identifier stored as text (e.g. "Matter Number") when the link is missing.
             if (parent is null && value is null && c.ParentKeyProperty is { Length: > 0 } key && record.Get(key) is { } code)
-                parent = FindById(c.ParentCollection, code);
+                parent = FindById(c.ParentCollection, VaultService.StripLink(code)); // tolerate "[[X]]" typed into a code field
         }
         _parents[record] = parent;
         return parent;
