@@ -6,7 +6,8 @@ namespace ObsidianMcp.Server.Records;
 public sealed record DocketItem(
     string Id, string Title, string Path, string? Client, string? Matter, string? Type, string? Status, string? Priority,
     string? DueDate, int? DaysUntilDue, bool Overdue, string? TargetDate, string? FollowUpDate, bool FollowUpDue,
-    string? NextAction, string? WaitingOn, string? CompletedDate, bool Active, DateTime Modified, int DaysSinceModified);
+    string? NextAction, string? WaitingOn, string? CompletedDate, bool Active, DateTime Modified, int DaysSinceModified,
+    bool OnDocket = true);
 
 /// <summary>Flexible docket filter. Every dashboard view is a combination of these fields.</summary>
 public sealed record DocketQuery
@@ -47,8 +48,10 @@ public sealed class DocketService(RecordService records)
         var c = Schema.WorkProductCollection;
         var matter = set.Parent(wp);
         var client = matter is null ? null : set.Parent(matter);
-        var status = wp.Get(c.StatusProperty);
-        var active = !IsInactive(status);
+        var active = IsActive(wp);
+        var flag = c.CompletedFlagProperty is { Length: > 0 } fp ? RecordService.ParseBool(wp.Get(fp)) : null;
+        // Vaults without a status property get a synthetic one from the completion flag (e.g. "Filed" / "Open").
+        var status = wp.Get(c.StatusProperty) ?? (c.CompletedFlagProperty is { Length: > 0 } ? (flag == true ? c.CompletedFlagProperty : "Open") : null);
         var due = wp.GetDate(F.DueDate);
         var followUp = wp.GetDate(F.FollowUpDate);
         int? days = due is null ? null : due.Value.DayNumber - Today.DayNumber;
@@ -72,8 +75,22 @@ public sealed class DocketService(RecordService records)
             wp.GetDate(F.CompletedDate)?.ToString("yyyy-MM-dd"),
             active,
             wp.Note.Modified,
-            (int)(DateTime.UtcNow - wp.Note.Modified).TotalDays);
+            (int)(DateTime.UtcNow - wp.Note.Modified).TotalDays,
+            active && IsDocketType(wp.Get(F.Type)));
     }
+
+    /// <summary>Not finished: no inactive status, completion flag not set, or a type that is always active.</summary>
+    public bool IsActive(Record wp)
+    {
+        var c = Schema.WorkProductCollection;
+        var type = wp.Get(F.Type);
+        if (type is not null && F.AlwaysActiveTypes.Contains(type, StringComparer.OrdinalIgnoreCase)) return true;
+        if (c.CompletedFlagProperty is { Length: > 0 } flag && RecordService.ParseBool(wp.Get(flag)) == true) return false;
+        return !IsInactive(wp.Get(c.StatusProperty));
+    }
+
+    public bool IsDocketType(string? type) =>
+        F.DocketTypes is null || (type is not null && F.DocketTypes.Contains(type, StringComparer.OrdinalIgnoreCase));
 
     public bool IsInactive(string? status) =>
         status is not null && Schema.WorkProductCollection.InactiveStatuses.Contains(status, StringComparer.OrdinalIgnoreCase);
@@ -92,7 +109,7 @@ public sealed class DocketService(RecordService records)
             if (client is not null && !ReferenceEquals(set.Ancestor(wp, RecordSchema.Client), client)) continue;
             var it = ToItem(wp, set);
 
-            if (!includeCompleted && !it.Active) continue;
+            if (!includeCompleted && !it.OnDocket) continue;
             if (!q.IncludeOverdue && it.Overdue) continue;
             if (q.OnlyOverdue && !it.Overdue) continue;
             if (q.WorkProductTypes is { Count: > 0 } types &&
@@ -157,7 +174,8 @@ public sealed class DocketService(RecordService records)
         var set = records.Snapshot();
         var (active, _) = Query(new DocketQuery { Client = client, Limit = 1000 }, set);
         var today = Today;
-        int Due(int days) => active.Count(i => i.DaysUntilDue is { } d && d >= 0 && d <= days);
+        // Same window as the vault dashboards: from today up to, but not including, today + N days ("due today" is N = 1).
+        int Due(int days) => active.Count(i => i.DaysUntilDue is { } d && d >= 0 && d < days);
         static IEnumerable<object> Group(IEnumerable<DocketItem> items, Func<DocketItem, string?> by) =>
             items.GroupBy(i => by(i) ?? "(none)").OrderByDescending(g => g.Count()).Select(g => new { key = g.Key, count = g.Count() });
 
@@ -168,7 +186,7 @@ public sealed class DocketService(RecordService records)
             client,
             active = active.Count,
             overdue = active.Count(i => i.Overdue),
-            due_today = Due(0),
+            due_today = Due(1),
             due_in_7_days = Due(7),
             due_in_30_days = Due(30),
             no_due_date = active.Count(i => i.DueDate is null),
@@ -209,11 +227,16 @@ public sealed class DocketService(RecordService records)
             var it = ToItem(wp, set);
             void Add(string severity, string code, string msg, string? prop = null) =>
                 issues.Add(new ValidationIssue(severity, code, msg, wp.Path, wp.Id, prop));
-            if (it.Active && it.DueDate is null) Add("warning", "missing_due_date", "Active Work Product has no due date.", F.DueDate);
-            if (it.Active && it.NextAction is null) Add("info", "missing_next_action", "Active Work Product has no next action.", F.NextAction);
-            if (string.Equals(it.Status, F.WaitingStatus, StringComparison.OrdinalIgnoreCase) && it.WaitingOn is null)
+            // Open work that is off the docket only because its type is missing or not a recognised value. (Allowed types that
+            // are deliberately not docket types, e.g. internal IT work, are fine.)
+            var allowedTypes = Schema.WorkProductCollection.Properties.TryGetValue(F.Type, out var tp) ? tp.Values : null;
+            if (it.Active && !it.OnDocket && (it.Type is null || (allowedTypes is { Count: > 0 } && !allowedTypes.Contains(it.Type, StringComparer.OrdinalIgnoreCase))))
+                Add("warning", "unclassified", $"Open Work Product with {(it.Type is null ? "no type" : $"unrecognised type '{it.Type}'")}, so it is not on the docket.", F.Type);
+            if (it.OnDocket && it.DueDate is null && F.DueDate.Length > 0) Add("warning", "missing_due_date", "Active Work Product has no due date.", F.DueDate);
+            if (it.OnDocket && it.NextAction is null && F.NextAction.Length > 0) Add("info", "missing_next_action", "Active Work Product has no next action.", F.NextAction);
+            if (F.WaitingOn.Length > 0 && string.Equals(it.Status, F.WaitingStatus, StringComparison.OrdinalIgnoreCase) && it.WaitingOn is null)
                 Add("warning", "waiting_without_dependency", $"Status is '{F.WaitingStatus}' but '{F.WaitingOn}' is empty.", F.WaitingOn);
-            if (!it.Active && it.CompletedDate is null && !string.Equals(it.Status, Schema.WorkProductCollection.ArchivedStatus, StringComparison.OrdinalIgnoreCase))
+            if (F.CompletedDate.Length > 0 && !it.Active && it.CompletedDate is null && !string.Equals(it.Status, Schema.WorkProductCollection.ArchivedStatus, StringComparison.OrdinalIgnoreCase))
                 Add("warning", "missing_completed_date", "Inactive Work Product has no completed date.", F.CompletedDate);
             if (it.Active && it.TargetDate is not null && it.DueDate is not null && string.CompareOrdinal(it.TargetDate, it.DueDate) > 0)
                 Add("warning", "target_after_due", $"Target date {it.TargetDate} is after due date {it.DueDate}.", F.TargetDate);

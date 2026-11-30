@@ -42,6 +42,7 @@ public sealed class ContextService(RecordService records, DocketService docket)
             version = client.Note.Version,
             properties = client.Properties,
             preferences = includePreferences ? Sections(client.Note, Schema.ClientContextSections) : null,
+            reference_notes = ClientReferences(client),
             matters = matters.OrderBy(m => m.Id).Select(m => new
             {
                 id = m.Id,
@@ -198,7 +199,26 @@ public sealed class ContextService(RecordService records, DocketService docket)
         path = client.Path,
         status = client.Get(Schema.ClientCollection.StatusProperty),
         preferences = Sections(client.Note, Schema.ClientContextSections),
+        reference_notes = ClientReferences(client),
     };
+
+    /// <summary>Notes in the client's reference folders (configured with tokens such as {Name}); read them with get_note.</summary>
+    public IReadOnlyList<object> ClientReferences(Record client)
+    {
+        if (Schema.ClientReferenceFolders.Count == 0) return [];
+        var tokens = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["client_id"] = client.Id, ["title"] = client.Note.Title };
+        foreach (var (k, v) in client.Properties) tokens.TryAdd(k, VaultService.PropertyValues(v).FirstOrDefault()?.Trim() ?? "");
+        var folders = Schema.ClientReferenceFolders
+            .Select(f => System.Text.RegularExpressions.Regex.Replace(f, @"\{([^{}]+)\}", m => tokens.GetValueOrDefault(m.Groups[1].Value, "\u0000")))
+            .Where(f => !f.Contains('\u0000'))
+            .Select(f => f.Trim('/') + "/")
+            .ToList();
+        return Vault.GetAllNotes()
+            .Where(n => folders.Any(f => n.Path.StartsWith(f, StringComparison.OrdinalIgnoreCase)))
+            .OrderBy(n => n.Path, StringComparer.OrdinalIgnoreCase)
+            .Select(n => (object)new { title = n.Title, path = n.Path, headings = n.Parsed.Headings.Where(h => h.Level <= 2).Select(h => h.Text).Take(15) })
+            .ToList();
+    }
 
     private IEnumerable<object> Related(Record matter, RecordSet set)
     {
@@ -243,6 +263,9 @@ public sealed class ContextService(RecordService records, DocketService docket)
                     .ToDictionary(kv => kv.Key, kv => Truncate(kv.Value, 1500)),
             });
 
+    /// <summary>Obsidian view files (Bases, canvases) are embedded in notes but are not documents.</summary>
+    private static readonly HashSet<string> NonAttachmentExtensions = new(StringComparer.OrdinalIgnoreCase) { ".base", ".canvas" };
+
     /// <summary>Attachments of a record: linked non-markdown files, an "attachments" property, and files in a folder named after the note.</summary>
     public IReadOnlyList<string> Attachments(Record record)
     {
@@ -250,13 +273,14 @@ public sealed class ContextService(RecordService records, DocketService docket)
         foreach (var link in record.Note.Parsed.Links)
         {
             var ext = Path.GetExtension(link.Target);
-            if (ext.Length > 0 && !VaultService.IsNoteExtension(ext) && Vault.ResolveAttachment(link.Target, record.Path) is { } a) result.Add(a);
+            if (ext.Length > 0 && !VaultService.IsNoteExtension(ext) && !NonAttachmentExtensions.Contains(ext) &&
+                Vault.ResolveAttachment(link.Target, record.Path) is { } a) result.Add(a);
         }
         if (record.Properties.TryGetValue("attachments", out var raw))
             foreach (var v in VaultService.PropertyValues(raw))
                 if (Vault.ResolveAttachment(v, record.Path) is { } a) result.Add(a);
         var folder = Path.Combine(Path.GetDirectoryName(record.Path) ?? "", record.Note.Title).Replace('\\', '/');
-        try { result.AddRange(Vault.EnumerateFiles(folder).Where(f => !f.EndsWith(".md", StringComparison.OrdinalIgnoreCase))); }
+        try { result.AddRange(Vault.EnumerateFiles(folder).Where(f => !VaultService.IsNoteExtension(Path.GetExtension(f)) && !NonAttachmentExtensions.Contains(Path.GetExtension(f)))); }
         catch (VaultException) { }
         return result.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
     }
